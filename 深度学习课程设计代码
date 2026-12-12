@@ -1,0 +1,214 @@
+"""Two-link robot trajectory tracking with learned inverse dynamics.
+
+The script trains a small MLP to approximate inverse dynamics, compares it
+with PD control and analytic inverse-dynamics feedforward, and saves all
+metrics and figures used in the course report.
+"""
+
+from pathlib import Path
+import json
+
+import matplotlib.pyplot as plt
+from matplotlib import font_manager
+import numpy as np
+from sklearn.neural_network import MLPRegressor
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+
+SEED = 2026
+DT = 0.005
+DURATION = 8.0
+OUT = Path(__file__).parent / "results"
+
+
+def dynamics_terms(q, qd, mass_scale=1.0):
+    """Return M(q), C(q, qd)qd and G(q) for a planar two-link arm."""
+    m1, m2 = 1.0 * mass_scale, 0.8 * mass_scale
+    l1, l2 = 1.0, 0.8
+    lc1, lc2 = l1 / 2, l2 / 2
+    i1 = m1 * l1**2 / 12
+    i2 = m2 * l2**2 / 12
+    g = 9.81
+
+    q1, q2 = q
+    dq1, dq2 = qd
+    c2, s2 = np.cos(q2), np.sin(q2)
+    m11 = i1 + i2 + m1 * lc1**2 + m2 * (l1**2 + lc2**2 + 2 * l1 * lc2 * c2)
+    m12 = i2 + m2 * (lc2**2 + l1 * lc2 * c2)
+    m22 = i2 + m2 * lc2**2
+    mass = np.array([[m11, m12], [m12, m22]])
+    h = -m2 * l1 * lc2 * s2
+    coriolis = np.array([h * (2 * dq1 * dq2 + dq2**2), -h * dq1**2])
+    gravity = np.array([
+        (m1 * lc1 + m2 * l1) * g * np.cos(q1) + m2 * lc2 * g * np.cos(q1 + q2),
+        m2 * lc2 * g * np.cos(q1 + q2),
+    ])
+    return mass, coriolis, gravity
+
+
+def inverse_dynamics(q, qd, qdd, mass_scale=1.0):
+    mass, coriolis, gravity = dynamics_terms(q, qd, mass_scale)
+    return mass @ qdd + coriolis + gravity
+
+
+def desired_trajectory(t):
+    q = np.array([
+        0.55 * np.sin(0.75 * t) + 0.20 * np.sin(1.60 * t),
+        0.45 * np.cos(0.60 * t) - 0.18 * np.sin(1.35 * t),
+    ])
+    qd = np.array([
+        0.55 * 0.75 * np.cos(0.75 * t) + 0.20 * 1.60 * np.cos(1.60 * t),
+        -0.45 * 0.60 * np.sin(0.60 * t) - 0.18 * 1.35 * np.cos(1.35 * t),
+    ])
+    qdd = np.array([
+        -0.55 * 0.75**2 * np.sin(0.75 * t) - 0.20 * 1.60**2 * np.sin(1.60 * t),
+        -0.45 * 0.60**2 * np.cos(0.60 * t) + 0.18 * 1.35**2 * np.sin(1.35 * t),
+    ])
+    return q, qd, qdd
+
+
+def make_dataset(n=12000):
+    rng = np.random.default_rng(SEED)
+    q = rng.uniform([-1.2, -1.2], [1.2, 1.2], size=(n, 2))
+    qd = rng.uniform([-2.0, -2.0], [2.0, 2.0], size=(n, 2))
+    qdd = rng.uniform([-3.0, -3.0], [3.0, 3.0], size=(n, 2))
+    x = np.column_stack([q, qd, qdd])
+    y = np.vstack([inverse_dynamics(q[i], qd[i], qdd[i]) for i in range(n)])
+    return x, y
+
+
+def train_model():
+    x, y = make_dataset()
+    split = 10000
+    model = make_pipeline(
+        StandardScaler(),
+        MLPRegressor(
+            hidden_layer_sizes=(64, 64),
+            activation="tanh",
+            solver="adam",
+            learning_rate_init=1e-3,
+            max_iter=350,
+            early_stopping=True,
+            validation_fraction=0.1,
+            n_iter_no_change=20,
+            random_state=SEED,
+        ),
+    )
+    model.fit(x[:split], y[:split])
+    pred = model.predict(x[split:])
+    test_rmse = np.sqrt(np.mean((pred - y[split:]) ** 2, axis=0))
+    return model, test_rmse
+
+
+def simulate(controller, model=None, mass_scale=1.10):
+    steps = int(DURATION / DT) + 1
+    time = np.linspace(0, DURATION, steps)
+    q = np.array([0.10, -0.10], dtype=float)
+    qd = np.zeros(2)
+    kp = np.diag([70.0, 55.0])
+    kd = np.diag([14.0, 11.0])
+    qs, qds, refs, torques = [], [], [], []
+
+    for t in time:
+        q_ref, qd_ref, qdd_ref = desired_trajectory(t)
+        tau = kp @ (q_ref - q) + kd @ (qd_ref - qd)
+        if controller == "mlp":
+            feature = np.r_[q_ref, qd_ref, qdd_ref].reshape(1, -1)
+            tau += model.predict(feature)[0]
+        elif controller == "analytic":
+            tau += inverse_dynamics(q_ref, qd_ref, qdd_ref, mass_scale=1.0)
+
+        mass, coriolis, gravity = dynamics_terms(q, qd, mass_scale=mass_scale)
+        qdd = np.linalg.solve(mass, tau - coriolis - gravity)
+        qd = qd + qdd * DT
+        q = q + qd * DT
+        qs.append(q.copy())
+        qds.append(qd.copy())
+        refs.append(q_ref)
+        torques.append(tau)
+
+    return {
+        "time": time,
+        "q": np.asarray(qs),
+        "qd": np.asarray(qds),
+        "ref": np.asarray(refs),
+        "tau": np.asarray(torques),
+    }
+
+
+def metrics(result):
+    error = result["q"] - result["ref"]
+    settled = error[result["time"] >= 0.5]
+    return {
+        "joint_rmse_rad": np.sqrt(np.mean(error**2, axis=0)).tolist(),
+        "mean_rmse_rad": float(np.sqrt(np.mean(error**2))),
+        "max_abs_error_rad": float(np.max(np.abs(error))),
+        "settled_rmse_rad": float(np.sqrt(np.mean(settled**2))),
+        "settled_max_abs_error_rad": float(np.max(np.abs(settled))),
+        "torque_rms_nm": float(np.sqrt(np.mean(result["tau"] ** 2))),
+    }
+
+
+def plot_results(results):
+    font_path = Path("C:/Windows/Fonts/msyh.ttc")
+    if font_path.exists():
+        font_manager.fontManager.addfont(font_path)
+        font_name = font_manager.FontProperties(fname=font_path).get_name()
+        plt.rcParams["font.sans-serif"] = [font_name]
+    plt.rcParams.update({"font.size": 9, "figure.dpi": 160, "axes.unicode_minus": False})
+    colors = {"PD": "#6b7280", "PD+MLP": "#2563eb", "PD+解析模型": "#059669"}
+
+    fig, axes = plt.subplots(2, 1, figsize=(7.2, 4.8), sharex=True)
+    for joint, ax in enumerate(axes):
+        first = next(iter(results.values()))
+        ax.plot(first["time"], first["ref"][:, joint], "k--", lw=1.4, label="期望轨迹")
+        for name, result in results.items():
+            ax.plot(result["time"], result["q"][:, joint], lw=1.0, color=colors[name], label=name)
+        ax.set_ylabel(f"关节 {joint + 1} 角度 / rad")
+        ax.grid(alpha=0.22)
+    axes[-1].set_xlabel("时间 / s")
+    axes[0].legend(ncol=4, fontsize=8, loc="upper right")
+    fig.tight_layout()
+    fig.savefig(OUT / "trajectory_tracking.png", bbox_inches="tight")
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(7.2, 3.4))
+    for name, result in results.items():
+        e = np.linalg.norm(result["q"] - result["ref"], axis=1)
+        ax.plot(result["time"], e, lw=1.1, color=colors[name], label=name)
+    ax.set(xlabel="时间 / s", ylabel="关节误差二范数 / rad")
+    ax.grid(alpha=0.22)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(OUT / "tracking_error.png", bbox_inches="tight")
+    plt.close(fig)
+
+
+def main():
+    OUT.mkdir(parents=True, exist_ok=True)
+    model, test_rmse = train_model()
+    results = {
+        "PD": simulate("pd"),
+        "PD+MLP": simulate("mlp", model=model),
+        "PD+解析模型": simulate("analytic"),
+    }
+    summary = {"mlp_test_torque_rmse_nm": test_rmse.tolist()}
+    summary.update({name: metrics(result) for name, result in results.items()})
+    summary["mass_mismatch_sensitivity"] = {}
+    for scale in (1.0, 1.1, 1.2):
+        cases = {
+            "PD": simulate("pd", mass_scale=scale),
+            "PD+MLP": simulate("mlp", model=model, mass_scale=scale),
+            "PD+解析模型": simulate("analytic", mass_scale=scale),
+        }
+        summary["mass_mismatch_sensitivity"][f"{scale:.1f}"] = {
+            name: metrics(result)["settled_rmse_rad"] for name, result in cases.items()
+        }
+    (OUT / "metrics.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    plot_results(results)
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
